@@ -205,7 +205,7 @@ function upstreamReleaseLink(version: string): string {
 	return `[v${version}](https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/v${version})`;
 }
 
-function renderPrompt(template: string, context: prompt.TemplateContext): { system: string; user: string } {
+export function renderPrompt(template: string, context: prompt.TemplateContext): { system: string; user: string } {
 	const separator = template.indexOf(USER_SEPARATOR);
 	return {
 		system: template.slice(0, separator).trim(),

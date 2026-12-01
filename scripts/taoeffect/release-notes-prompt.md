@@ -8,13 +8,13 @@ You write concise GitHub release notes from git commit messages.
 - Do not include code fences, introductions, conclusions, or empty sections.
 - If there are no important changes, reply with only the word NONE.
 <!-- USER -->
-Summarize important changes in {{tag}} since {{#if previous}}{{previous}}{{else}}upstream oh-my-pi {{upstreamTag}}{{/if}}.
+Summarize important changes in {{ tag }} since {% if previous %}{{ previous }}{% else %}upstream oh-my-pi {{ upstreamTag }}{% endif %}.
 
-The fork's npm package is '{{npmPackage}}'; spell it exactly like this if you decide to mention it.
+The fork's npm package is '{{ npmPackage }}'; spell it exactly like this if you decide to mention it.
 
 Commit messages:
-{{commits}}
-{{#if omitted}}
+{{ commits }}
+{% if omitted %}
 
-({{omitted}} older commits are not shown.)
-{{/if}}
+({{ omitted }} older commits are not shown.)
+{% endif %}

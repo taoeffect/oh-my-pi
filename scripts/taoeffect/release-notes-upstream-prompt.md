@@ -9,18 +9,18 @@ You write concise GitHub release notes for a fork of oh-my-pi. Your input is the
 - Do not include code fences, introductions, conclusions, version numbers, or empty sections.
 - If there are no important changes, reply with only the word NONE.
 <!-- USER -->
-Summarize the important changes in upstream oh-my-pi after v{{previousBase}}.
+Summarize the important changes in upstream oh-my-pi after v{{ previousBase }}.
 
-Changelogs, newest first; "unreleased" holds the changes after v{{upstreamBase}} that no upstream release includes yet:
-{{#each releases}}
-{{#if notes}}
+Changelogs, newest first; "unreleased" holds the changes after v{{ upstreamBase }} that no upstream release includes yet:
+{% for release in releases %}
+{% if release.notes %}
 
-<release version="{{#if version}}{{version}}{{else}}unreleased{{/if}}">
-{{notes}}
+<release version="{% if release.version %}{{ release.version }}{% else %}unreleased{% endif %}">
+{{ release.notes }}
 </release>
-{{/if}}
-{{/each}}
-{{#if omitted}}
+{% endif %}
+{% endfor %}
+{% if omitted %}
 
-({{omitted}} older releases are not shown.)
-{{/if}}
+({{ omitted }} older releases are not shown.)
+{% endif %}

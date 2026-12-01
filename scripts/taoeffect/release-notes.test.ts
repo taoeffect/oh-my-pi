@@ -10,7 +10,10 @@ import {
 	listForkCommits,
 	readForkChangelogAdditions,
 	readReleaseNotesReply,
+	renderPrompt,
 } from "./release-notes";
+import releaseNotesPrompt from "./release-notes-prompt.md" with { type: "text" };
+import upstreamNotesPrompt from "./release-notes-upstream-prompt.md" with { type: "text" };
 
 describe("keepNewestThatFit", () => {
 	test("keeps the newest entries that fit and counts every other entry in the range as omitted", () => {
@@ -208,5 +211,47 @@ describe("readReleaseNotesReply", () => {
 		["a reply with no choices", {}, /finish_reason: none/],
 	])("rejects %s instead of publishing partial or empty notes", (_case, reply, error) => {
 		expect(() => readReleaseNotesReply(reply)).toThrow(error);
+	});
+});
+
+// The release job renders these prompts only after the build and test jobs; a
+// template the prompt engine rejects must fail here, in the lint job, instead.
+describe("renderPrompt", () => {
+	test("names the previous fork release, or the upstream base for the first one", () => {
+		const context = {
+			tag: "v19.4.0-taoeffect.2",
+			upstreamTag: "v19.4.0",
+			npmPackage: "@taoeffects/omp",
+			commits: "fix: a <b> & c",
+			omitted: 0,
+		};
+
+		const first = renderPrompt(releaseNotesPrompt, context).user;
+		expect(first).toContain("since upstream oh-my-pi v19.4.0.");
+		expect(first).toContain("Commit messages:\nfix: a <b> & c");
+		expect(first).not.toContain("older commits");
+
+		const later = renderPrompt(releaseNotesPrompt, { ...context, previous: "v19.4.0-taoeffect.1", omitted: 3 }).user;
+		expect(later).toContain("since v19.4.0-taoeffect.1.");
+		expect(later).toContain("(3 older commits are not shown.)");
+	});
+
+	test("lists only upstream releases with notes, and labels the unreleased entries", () => {
+		const { user } = renderPrompt(upstreamNotesPrompt, {
+			previousBase: "18.17.0",
+			upstreamBase: "19.4.0",
+			releases: [
+				{ notes: "- Unreleased change" },
+				{ version: "19.4.0", notes: "" },
+				{ version: "19.3.0", notes: "- Older" },
+			],
+			omitted: 2,
+		});
+
+		expect(user).toContain(
+			'<release version="unreleased">\n- Unreleased change\n</release>\n\n<release version="19.3.0">\n- Older\n</release>',
+		);
+		expect(user).not.toContain('version="19.4.0"');
+		expect(user).toContain("(2 older releases are not shown.)");
 	});
 });
