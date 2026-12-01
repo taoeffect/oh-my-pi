@@ -5,18 +5,18 @@ import {
 	getActiveOrPendingClient,
 	getOrCreateClient,
 	isRustAnalyzerClient,
+	isTypeScriptLanguageServerClient,
 	listCargoManifests,
 	type LspServerStatus,
 	notifySaved,
 	refreshOpenFiles,
 	sendNotification,
 	sendRequest,
-	shutdownClientInstance,
+	shutdownClientServer,
 	syncContent,
 	WARMUP_TIMEOUT_MS,
 } from "./client";
 import { getServersForFile, type LspConfig, loadConfig } from "./config";
-import { MUX_RESTART_METHOD } from "./mux/protocol";
 import type { LspClient, ServerConfig } from "./types";
 
 /**
@@ -141,22 +141,10 @@ export async function syncFileContent(
 	signal?: AbortSignal,
 	createMissing = true,
 ): Promise<void> {
-	throwIfAborted(signal);
-	await Promise.allSettled(
-		servers.map(async ([_serverName, serverConfig]) => {
-			throwIfAborted(signal);
-			if (serverConfig.createClient) {
-				return;
-			}
-			const client = createMissing
-				? await getOrCreateClient(serverConfig, cwd, undefined, signal)
-				: await getActiveOrPendingClient(serverConfig, cwd, signal);
-			if (!client) return;
-			throwIfAborted(signal);
-			await syncContent(client, absolutePath, content, signal);
-		}),
-	);
-	throwIfAborted(signal);
+	await forEachServerClient(servers, cwd, signal, createMissing, async client => {
+		throwIfAborted(signal);
+		await syncContent(client, absolutePath, content, signal);
+	});
 }
 
 /**
@@ -174,6 +162,20 @@ export async function notifyFileSaved(
 	signal?: AbortSignal,
 	createMissing = true,
 ): Promise<void> {
+	await forEachServerClient(servers, cwd, signal, createMissing, client => notifySaved(client, absolutePath, signal));
+}
+
+/**
+ * Runs `action` on every LSP server's client, settling all of them: custom linters are
+ * skipped, and without `createMissing` only already running or starting clients are used.
+ */
+async function forEachServerClient(
+	servers: Array<[string, ServerConfig]>,
+	cwd: string,
+	signal: AbortSignal | undefined,
+	createMissing: boolean,
+	action: (client: LspClient) => Promise<void>,
+): Promise<void> {
 	throwIfAborted(signal);
 	await Promise.allSettled(
 		servers.map(async ([_serverName, serverConfig]) => {
@@ -185,7 +187,7 @@ export async function notifyFileSaved(
 				? await getOrCreateClient(serverConfig, cwd, undefined, signal)
 				: await getActiveOrPendingClient(serverConfig, cwd, signal);
 			if (!client) return;
-			await notifySaved(client, absolutePath, signal);
+			await action(client);
 		}),
 	);
 	throwIfAborted(signal);
@@ -259,6 +261,11 @@ export function reloadConfigurationParams(config: ServerConfig): { settings: Rec
 
 export async function reloadServer(client: LspClient, serverName: string, signal?: AbortSignal): Promise<string> {
 	throwIfAborted(signal);
+	if (serverName === "typescript-language-server" || isTypeScriptLanguageServerClient(client)) {
+		// The wrapper can still acknowledge writes after its tsserver child dies.
+		// Replacing the wrapper, not refreshing its settings, recovers that child.
+		return restartServer(client, serverName);
+	}
 	// Gate on the binary: some servers (Roslyn) crash on an unknown method (#8571).
 	if (isRustAnalyzerClient(client) || serverName === "rust-analyzer") {
 		// reloadWorkspace refreshes only the projects found at initialize; a new crate needs a restart.
@@ -290,12 +297,7 @@ export async function reloadServer(client: LspClient, serverName: string, signal
 }
 
 async function restartServer(client: LspClient, serverName: string): Promise<string> {
-	// A per-session teardown only detaches from a broker-shared server; ask the
-	// mux to kill it first (best-effort: the link may be the thing that is wedged).
-	if (client.proc.sharedMux) {
-		await sendNotification(client, MUX_RESTART_METHOD, undefined, AbortSignal.timeout(2_000)).catch(() => {});
-	}
-	if (!(await shutdownClientInstance(client))) {
+	if (!(await shutdownClientServer(client))) {
 		throw new Error(`Failed to restart ${serverName}: server process did not exit after kill`);
 	}
 	return `Restarted ${serverName}`;

@@ -1,16 +1,19 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ModelRegistry } from "../../src/config/model-registry";
+import { Settings } from "../../src/config/settings";
 import type { CustomTool, CustomToolContext } from "../../src/extensibility/custom-tools/types";
 import { bindPreparedExtensions } from "../../src/extensibility/extensions/loader";
 import type { PreparedExtension } from "../../src/extensibility/extensions/types";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
 import { MCPManager } from "../../src/mcp/manager";
+import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
 import { setCurrentThreadId } from "../../src/thread/identity";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
+import { agentsThreadService } from "../../src/thread/services/agents";
 import { authService } from "../../src/thread/services/auth";
 import { integrationsThreadService } from "../../src/thread/services/integrations";
 import { RemoteMCPManager } from "../../src/thread/services/mcp-remote";
@@ -37,6 +40,17 @@ export interface IntegrationsProbe {
 		args: Record<string, unknown>,
 		signal?: AbortSignal,
 	): Promise<ToolCallOutcome>;
+	/** Call as `scope`, pausing after attribution until both participating workers have tracked their call. */
+	mcpScopedCall(scope: string, toolName: string, toolCallId: string, barrier: Int32Array): Promise<ToolCallOutcome>;
+	/** Open the MCP view `scope` on main, as a subagent's spawn does, and call `server`'s `toolName` as that view. */
+	mcpCallInView(scope: string, server: string, toolName: string): Promise<ToolCallOutcome>;
+	/** Open the MCP view `scope` on main and nothing more, as a subagent's MCP follower does before its session exists. */
+	mcpOpenView(scope: string): Promise<void>;
+	/**
+	 * Open a session of agent `agentId` here, as a subagent's spawn does: first its MCP view on main (the session's
+	 * id), then the session, which the agents service publishes to main. Returns the session's key and the view's scope.
+	 */
+	openAgentSession(agentId: string, registry: ModelRegistry): Promise<{ key: string; scope: string }>;
 	/** Subscribe to the remote manager's tool changes; the returned promise settles on the first one. */
 	watchTools(): Promise<{ changed: Promise<void> }>;
 	/** Execute a main-defined custom tool with a worker-side context; optionally abort on its first update. */
@@ -49,7 +63,6 @@ export interface IntegrationsProbe {
 	/** Read bridged executor options synchronously, as the child does. */
 	readOptions(options: ExecutorOptions): Promise<{
 		roots: unknown;
-		suffix: string | undefined;
 		localRoot: string;
 		approvalTargets: readonly string[] | undefined;
 	}>;
@@ -72,13 +85,14 @@ async function runTool(
 	ctx: CustomToolContext,
 	args: Record<string, unknown>,
 	abort: AbortSignal | "on-update" | undefined,
+	toolCallId = "call-1",
 ): Promise<ToolCallOutcome> {
 	const updates: string[] = [];
 	const controller = new AbortController();
 	const signal = abort instanceof AbortSignal ? abort : controller.signal;
 	try {
 		const result = await tool.execute(
-			"call-1",
+			toolCallId,
 			args,
 			partial => {
 				updates.push(resultText(partial));
@@ -110,6 +124,9 @@ function workerContext(registry: ModelRegistry, onAbort: () => void): CustomTool
 	};
 }
 
+/** The sessions `openAgentSession` built, kept for the worker's life: the session directory holds them weakly. */
+const agentSessions: AgentSession[] = [];
+
 function buildProbe(): IntegrationsProbe {
 	let unwatch: (() => void) | undefined;
 	return {
@@ -140,6 +157,61 @@ function buildProbe(): IntegrationsProbe {
 				signal,
 			);
 		},
+		mcpScopedCall: async (scope, toolName, toolCallId, barrier) => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			manager.openToolScope(scope);
+			const tool = createMCPProxyTools(manager, scope).find(candidate => candidate.mcpToolName === toolName);
+			if (!tool) throw new Error(`no proxy for ${toolName}`);
+			const trackToolCall = manager.trackToolCall;
+			manager.trackToolCall = (callScope, callId) => {
+				const release = trackToolCall.call(manager, callScope, callId);
+				Atomics.add(barrier, 0, 1);
+				Atomics.notify(barrier, 0);
+				while (true) {
+					const count = Atomics.load(barrier, 0);
+					if (count >= 2) break;
+					Atomics.wait(barrier, 0, count);
+				}
+				return release;
+			};
+			try {
+				return await runTool(tool, {} as CustomToolContext, {}, undefined, toolCallId);
+			} finally {
+				manager.trackToolCall = trackToolCall;
+			}
+		},
+		mcpCallInView: async (scope, server, toolName) => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			manager.openToolScope(scope);
+			const tool = createMCPProxyTools(manager, scope).find(
+				candidate => candidate.mcpServerName === server && candidate.mcpToolName === toolName,
+			);
+			if (!tool) throw new Error(`no proxy for ${server}/${toolName}`);
+			return runTool(tool, {} as CustomToolContext, {}, undefined);
+		},
+		mcpOpenView: async scope => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			manager.openToolScope(scope);
+		},
+		openAgentSession: async (agentId, registry) => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			const sessionManager = SessionManager.inMemory();
+			const scope = sessionManager.getSessionId();
+			manager.openToolScope(scope);
+			const session = new AgentSession({
+				agent: new Agent(),
+				sessionManager,
+				settings: Settings.isolated(),
+				modelRegistry: registry,
+				agentId,
+			});
+			agentSessions.push(session);
+			return { key: session.instanceKey, scope };
+		},
 		watchTools: async () => {
 			unwatch?.();
 			const { promise, resolve } = Promise.withResolvers<void>();
@@ -160,7 +232,6 @@ function buildProbe(): IntegrationsProbe {
 		},
 		readOptions: async options => ({
 			roots: options.extensionRoots?.(),
-			suffix: options.preparedSession?.promptSuffix("model-x"),
 			localRoot: options.localProtocolOptions ? resolveLocalRoot(options.localProtocolOptions) : "",
 			approvalTargets: options.customTools?.[0]?.approvalCacheTargets?.({ path: "a.txt" }),
 		}),
@@ -191,11 +262,16 @@ port.once("message", (init: { sync: MessagePort; counter: SharedArrayBuffer }) =
 		},
 		{ name: "integrations-fixture", sync: { port: init.sync, counter: new Int32Array(init.counter) } },
 	);
-	const services = [settingsThreadService, authService, integrationsThreadService];
+	// In `THREAD_SERVICES` order: codecs and exported classes are matched in install order.
+	const services = [settingsThreadService, authService, agentsThreadService, integrationsThreadService];
 	for (const service of services) service.installWorker?.(link);
 	link.handle("ping", nonce => nonce);
 	link.handle("boot", async globals => {
-		for (const service of services) await service.boot?.(globals[service.name], link);
+		for (const service of services) {
+			// The agents service runs only where the test installed its main half, which sent its globals.
+			if (service === agentsThreadService && globals.agents === undefined) continue;
+			await service.boot?.(globals[service.name], link);
+		}
 		const test = globals.test;
 		if (!isTestGlobals(test)) throw new Error("integrations fixture: missing test globals");
 		await test.ready(buildProbe());

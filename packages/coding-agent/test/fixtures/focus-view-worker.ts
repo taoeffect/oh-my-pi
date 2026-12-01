@@ -11,7 +11,7 @@ import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions, TextContent } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -28,8 +28,6 @@ import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { authService } from "../../src/thread/services/auth";
 import { identityThreadService } from "../../src/thread/services/identity";
-import { getApprovalGrants } from "../../src/tools/approval-cache";
-import { approveToolForSession } from "../../src/tools/session-approvals";
 
 /** What the worker-side session reports about itself. */
 export interface FocusSessionReport {
@@ -50,10 +48,6 @@ export interface FocusProbe {
 	/** Release the reply held between its two deltas. */
 	release(): Promise<void>;
 	report(id: string): Promise<FocusSessionReport>;
-	/** Approve tool `toolName` for the rest of the session, as its extension wrapper's "Approve <tool> Commands for Session" does. */
-	approveToolForSession(id: string, toolName: string): Promise<void>;
-	/** Remember `always-ask-cached` grant `key` in the session's conversation tier. */
-	recordSessionGrant(id: string, key: string): Promise<void>;
 	/** Drop every queued follow-up for good, as queue editing does. */
 	dropFollowUps(id: string): Promise<void>;
 }
@@ -180,17 +174,6 @@ const probe: FocusProbe = {
 	dropFollowUps: async id => {
 		const session = local(id);
 		session.dropQueuedMessages(session.agent.peekFollowUpQueue());
-	},
-	approveToolForSession: async (id, toolName) => {
-		approveToolForSession(local(id).sessionManager.getSessionId(), toolName);
-	},
-	recordSessionGrant: async (id, key) => {
-		const session = local(id);
-		getApprovalGrants(session.settings.getAgentDir(), session.sessionManager.getSessionId()).record(
-			key,
-			"read",
-			"session",
-		);
 	},
 };
 

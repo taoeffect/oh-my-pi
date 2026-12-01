@@ -71,7 +71,7 @@ describe("/yolo runtime toggle", () => {
 			settings: target.settings,
 			collabGuest: false,
 			showStatus,
-			editor: { setText: vi.fn() },
+			composer: { setText: vi.fn() },
 		} as unknown as InteractiveModeContext;
 		expect(await executeBuiltinSlashCommand("/yolo", { ctx })).toBe(true);
 		return String(showStatus.mock.calls.at(-1)?.[0]);

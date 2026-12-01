@@ -7,16 +7,22 @@
  * - format the generic approval prompt body.
  */
 import * as path from "node:path";
-import type { AgentTool, AgentToolContext, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
-import { replaceTabs, TERMINAL } from "@oh-my-pi/pi-tui";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { isRecord, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import type {
+	AgentTool,
+	AgentToolContext,
+	ToolApprovalDecision,
+	ToolApprovalQuery,
+	ToolTier,
+} from "@oh-my-pi/pi-agent-core";
+import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import { normalizeToLF } from "../edit/normalize";
 import type { ExtensionUIContext } from "../extensibility/extensions/types";
 import { cfgApprovalNotify } from "../modes/settings";
 import { isWarpCliAgentProtocolActive } from "../modes/warp-events";
 import approvalFolderTemplate from "../prompts/tools/approval-folder.md" with { type: "text" };
+import { shortenPath } from "../utils/render-utils";
+import { replaceTabs } from "../utils/text-width";
 import {
 	type ApprovalGrantStore,
 	type ApprovalGrants,
@@ -134,6 +140,34 @@ export function releaseYoloApprovalMode(settings: Settings): void {
 	else cfgToolsApprovalMode.override(settings, replaced);
 }
 
+/**
+ * Whether a tool-level `allow` decision can change the outcome from `prompt` to `allow`
+ * for `toolName` at `tier` under the configured approval mode and user policies.
+ */
+export function canToolAllowAvoidPrompt(
+	toolName: string,
+	tier: ToolTier,
+	context?: ApprovalContextSource | null,
+): boolean {
+	const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
+	const unmatched = resolvePolicy(
+		{ name: toolName, approval: () => ({ tier }) },
+		undefined,
+		approvalMode,
+		userPolicies,
+		undefined,
+	);
+	if (unmatched.policy !== "prompt") return false;
+	const matched = resolvePolicy(
+		{ name: toolName, approval: () => ({ tier, policy: "allow" }) },
+		undefined,
+		approvalMode,
+		userPolicies,
+		undefined,
+	);
+	return matched.policy === "allow";
+}
+
 export interface ResolvedApproval {
 	policy: ApprovalPolicy;
 	tier: ToolTier;
@@ -141,8 +175,8 @@ export interface ResolvedApproval {
 	override: boolean;
 	source?: "tool" | "user" | "mode" | "restriction";
 	/**
-	 * User-policy key that produced `source: "user"` (defaults to the tool name), or the keyed
-	 * sub-tool (an `xd://` device) a tool-owned or mode decision is about.
+	 * `tools.approval` key whose user policy decided the call: the tool's name, or its legacy name
+	 * when a renamed tool inherits that policy. Kept when a restricted folder turns it into a prompt.
 	 */
 	policyKey?: string;
 }
@@ -222,7 +256,6 @@ function resolveCachedModeApproval(
 		tier: decision.tier,
 		override: false,
 		source: "mode" as const,
-		...(decision.policyKey ? { policyKey: decision.policyKey } : {}),
 	};
 	const targets = approvalCacheTargets(tool, args);
 	if (targets.length === 0) {
@@ -303,28 +336,29 @@ function normalizeDecision(value: unknown): Omit<ResolvedApproval, "policy"> & {
 		const tier = isToolTier(record.tier) ? record.tier : "exec";
 		const reason = typeof record.reason === "string" && record.reason.length > 0 ? record.reason : undefined;
 		const policy = normalizePolicy(record.policy);
-		const policyKey =
-			typeof record.policyKey === "string" && record.policyKey.length > 0 ? record.policyKey : undefined;
 		return {
 			tier,
 			override: record.override === true,
 			...(policy ? { policy } : {}),
 			...(reason ? { reason } : {}),
-			...(policyKey ? { policyKey } : {}),
 		};
 	}
 
 	return { tier: "exec", override: false };
 }
 
+const PROMPTING_QUERY: ToolApprovalQuery = { prompts: true };
+const NON_PROMPTING_QUERY: ToolApprovalQuery = { prompts: false };
+
 function getToolDecision(
 	tool: ApprovalSubject,
 	args: unknown,
+	query: ToolApprovalQuery,
 	context?: AgentToolContext,
 ): Omit<ResolvedApproval, "policy"> & { policy?: ApprovalPolicy } {
 	const approval = tool.approval;
 	const decision: ToolApprovalDecision | undefined =
-		typeof approval === "function" ? approval(args, context) : approval;
+		typeof approval === "function" ? approval(args, context, query) : approval;
 	return normalizeDecision(decision);
 }
 
@@ -332,11 +366,11 @@ function getToolDecision(
  * Evaluate a tool's own approval declaration against `args` and return the
  * resulting capability tier, defaulting to `exec` when the tool omits an
  * approval. Unlike reading `tool.approval` directly, this runs function-valued
- * approvals — the write tool's `xd://` gate uses it to take a mounted device's
+ * approvals — the tool-command dispatch uses it to take a mounted tool's
  * argument-dependent tier instead of falling back to `exec`.
  */
 export function resolveToolTier(tool: ApprovalSubject, args: unknown, context?: AgentToolContext): ToolTier {
-	return getToolDecision(tool, args, context).tier;
+	return getToolDecision(tool, args, NON_PROMPTING_QUERY, context).tier;
 }
 
 function modeApprovesTier(mode: ApprovalMode, tier: ToolTier): boolean {
@@ -370,11 +404,6 @@ export function approvalRestrictions(
  *
  * Resolution order:
  *  1. Tool `approval(args)` decision, defaulting to tier "exec" when omitted.
- *     A decision may carry a `policyKey` — `tools.approval.<policyKey>` is then
- *     the user override consulted instead of `tools.approval.<tool.name>`, with
- *     the invoking tool's own policy as the fallback when the user set none for
- *     the keyed sub-tool (e.g. an `xd://` device dispatch without a device
- *     policy still honors `tools.approval.write`).
  *  2. User per-tool override, if set and valid.
  *  3. Active mode tier comparison. In `always-ask-cached`, a call whose
  *     `approvalCacheTargets` are all granted in `grants` is allowed instead
@@ -398,7 +427,7 @@ export function resolveApproval(
 	if (resolved.policy === "deny") return resolved;
 	const reason = restrictedFolderReason(tool, args, restrictions);
 	if (reason === undefined) return resolved;
-	// A restricted folder outranks every mode, policy, and grant. `override` keeps nested `xd://`
+	// A restricted folder outranks every mode, policy, and grant. `override` keeps nested tool-command
 	// dispatches asking, and a source other than `mode` makes the prompt neither session-grantable
 	// nor rememberable, so every call asks again.
 	return {
@@ -419,22 +448,16 @@ function resolvePolicy(
 	grants: ApprovalGrantStore | undefined,
 	context?: AgentToolContext,
 ): ResolvedApproval {
-	const decision = getToolDecision(tool, args, context);
-	const policyKey = decision.policyKey ?? tool.name;
-	const userPolicy = Object.hasOwn(userConfig, policyKey) ? normalizePolicy(userConfig[policyKey]) : undefined;
-	const fallbackPolicy =
-		policyKey !== tool.name && userPolicy === undefined && Object.hasOwn(userConfig, tool.name)
-			? normalizePolicy(userConfig[tool.name])
-			: undefined;
-	const effectiveUserPolicy = userPolicy ?? fallbackPolicy;
-	const userPolicyKey = userPolicy !== undefined ? policyKey : tool.name;
+	// Yolo honours only a decision's explicit `policy`; every other mode may prompt on it.
+	const decision = getToolDecision(tool, args, mode === "yolo" ? NON_PROMPTING_QUERY : PROMPTING_QUERY, context);
+	const userPolicy = Object.hasOwn(userConfig, tool.name) ? normalizePolicy(userConfig[tool.name]) : undefined;
 
 	// Legacy-name fallback for renamed tools (e.g. MCP mints that gained digits).
 	// Fail-closed: only `deny`/`prompt` carry over from the old key, so a
 	// forgotten restrictive policy keeps protecting the renamed tool, while a
 	// stale `allow` cannot mask a `deny` another user sets under the new name.
 	const legacyPolicy =
-		effectiveUserPolicy === undefined &&
+		userPolicy === undefined &&
 		typeof tool.legacyName === "string" &&
 		tool.legacyName !== tool.name &&
 		Object.hasOwn(userConfig, tool.legacyName)
@@ -442,8 +465,8 @@ function resolvePolicy(
 			: undefined;
 	const inheritedPolicy = legacyPolicy === "deny" || legacyPolicy === "prompt" ? legacyPolicy : undefined;
 	const inheritedPolicyKey = inheritedPolicy !== undefined ? tool.legacyName : undefined;
-	const combinedUserPolicy = effectiveUserPolicy ?? inheritedPolicy;
-	const combinedUserPolicyKey = effectiveUserPolicy !== undefined ? userPolicyKey : inheritedPolicyKey;
+	const combinedUserPolicy = userPolicy ?? inheritedPolicy;
+	const combinedUserPolicyKey = userPolicy !== undefined ? tool.name : inheritedPolicyKey;
 
 	if (decision.policy === "deny") {
 		return {
@@ -451,7 +474,6 @@ function resolvePolicy(
 			tier: decision.tier,
 			override: decision.override,
 			source: "tool",
-			...(decision.policyKey ? { policyKey: decision.policyKey } : {}),
 			...(decision.reason ? { reason: decision.reason } : {}),
 		};
 	}
@@ -472,7 +494,6 @@ function resolvePolicy(
 				tier: decision.tier,
 				override: false,
 				source: "tool",
-				...(decision.policyKey ? { policyKey: decision.policyKey } : {}),
 				...(decision.reason ? { reason: decision.reason } : {}),
 			};
 		}
@@ -491,7 +512,6 @@ function resolvePolicy(
 			tier: decision.tier,
 			override: true,
 			source: "tool",
-			...(decision.policyKey ? { policyKey: decision.policyKey } : {}),
 			...(decision.reason ? { reason: decision.reason } : {}),
 		};
 	}
@@ -502,7 +522,6 @@ function resolvePolicy(
 			tier: decision.tier,
 			override: false,
 			source: "tool",
-			...(decision.policyKey ? { policyKey: decision.policyKey } : {}),
 			...(decision.reason ? { reason: decision.reason } : {}),
 		};
 	}
@@ -536,10 +555,7 @@ function resolvePolicy(
 
 /** Whether `candidate` is `root` or lies below it; both are cache keys, so equally normalized. */
 function isWithinFolder(root: string, candidate: string): boolean {
-	const relative = path.relative(root, candidate);
-	if (relative === "") return true;
-	// `..name` is a child, not an escape: only a `..` segment leaves the root.
-	return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`);
+	return relativePathWithinNormalizedRoot(root, candidate) !== null;
 }
 
 /**
@@ -678,7 +694,8 @@ function formatPayloadValue(value: unknown, indent: number): string {
 	if (value === null) return "null";
 	if (typeof value === "boolean" || typeof value === "number") return String(value);
 	if (typeof value === "string") {
-		const normalized = replaceTabs(normalizeToLF(value));
+		// Display only: every line break, a lone CR included, becomes a row.
+		const normalized = replaceTabs(value.replace(/\r\n?/g, "\n"));
 		if (normalized.includes("\n")) {
 			const padding = " ".repeat(indent);
 			// Keep delimiters and commas outside the body, including in arrays.
@@ -719,7 +736,7 @@ function formatPayloadValue(value: unknown, indent: number): string {
 }
 
 /**
- * Layout a decoded device or MCP argument payload:
+ * Layout a decoded tool-command or MCP argument payload:
  * - standard JSON layout with 2-space indentation
  * - multiline strings (manifests, scripts, policy documents) expanded into quoted blocks
  * - tabs sanitized to spaces
@@ -846,9 +863,7 @@ function approvalGrantChoices(
  * Whether a call's prompt offers `always-ask-cached` grants: a prompt the mode itself raised
  * (`grants` is its store) for a call that names at least one cache target. Provider safety checks
  * are acknowledged per call, so they never offer a grant. Such a prompt replaces the session
- * options with grant choices, so a session approval never answers it; the tool wrapper and the
- * run status both read this one condition, so the status never reads "approved" for a prompt the
- * wrapper still shows.
+ * options with grant choices, so a session approval never answers it.
  */
 export function offersApprovalGrants(
 	tool: ApprovalSubject,
@@ -872,13 +887,15 @@ const APPROVE_ONCE_LABEL = "Approve Once";
  * Ask the user to approve a call that {@link offersApprovalGrants} through the host's select menu:
  * each grant for this conversation, each grant across sessions, `Approve Once`, then `Deny`. The
  * title is the caller's `prompt` for the call ({@link formatApprovalPrompt}) and the folder a
- * directory grant would cover. Anything but an offered approval is `deny`.
+ * directory grant would cover. `signal` (the call's abort signal) closes the menu. Anything but an
+ * offered approval is `deny`.
  */
 export async function selectApprovalGrant(
 	ui: Pick<ExtensionUIContext, "select">,
 	tool: ApprovalSubject,
 	args: unknown,
 	prompt: string,
+	signal?: AbortSignal,
 ): Promise<"once" | "deny" | ApprovalGrantAnswer> {
 	const folder = approvalFolderCandidate(tool, args);
 	const grants = approvalGrantChoices(tool, args, folder);
@@ -886,12 +903,11 @@ export async function selectApprovalGrant(
 	const listing = folder ? await approvalFolderListing(folder.key, APPROVAL_FOLDER_FULL_LISTING) : undefined;
 	const folderBlock = approvalFolderPromptBlock(folder?.label, listing);
 	const title = folderBlock ? `${prompt}\n${folderBlock}` : prompt;
-	const choice = await ui.select(title, [
-		...grants.map(grant => grant.label),
-		...grants.map(grant => grant.alwaysLabel),
-		APPROVE_ONCE_LABEL,
-		"Deny",
-	]);
+	const choice = await ui.select(
+		title,
+		[...grants.map(grant => grant.label), ...grants.map(grant => grant.alwaysLabel), APPROVE_ONCE_LABEL, "Deny"],
+		{ signal, blockedKind: "permission" },
+	);
 	if (choice === APPROVE_ONCE_LABEL) return "once";
 	for (const grant of grants) {
 		if (choice === grant.label) return { grant: grant.scope, always: false };
@@ -910,7 +926,7 @@ export async function selectApprovalGrant(
 export function notifyApprovalWaiting(settings: Settings | undefined, toolName: string, sessionName?: string): void {
 	if (!settings || cfgApprovalNotify.get(settings) !== "on") return;
 	if (isWarpCliAgentProtocolActive()) return;
-	TERMINAL.sendNotification({
+	notifyTerminal({
 		title: sessionName || "omp",
 		body: `Waiting for approval: ${toolName}`,
 		type: "approval",

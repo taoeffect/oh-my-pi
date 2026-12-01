@@ -1,7 +1,3 @@
-/**
- * `tools.approvalMode: always-ask-cached` — resolver semantics, the grant store, the prompt's
- * grant choices, and the wrapper's approve-then-remember cycle.
- */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -11,6 +7,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import {
+	type ExtensionActions,
+	type ExtensionContextActions,
 	type ExtensionUIContext,
 	type ExtensionUISelectItem,
 	getExtensionUISelectOptionLabel,
@@ -21,6 +19,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { formatApprovalPrompt, resolveApproval, selectApprovalGrant } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import {
 	APPROVAL_CACHE_FILENAME,
+	type ApprovalGrants,
 	approvalDirectoryKey,
 	approvalGrantKey,
 	clearApprovalGrants,
@@ -29,7 +28,7 @@ import {
 import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
 import { approveToolForSession } from "@oh-my-pi/pi-coding-agent/tools/session-approvals";
 import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { shortenPath } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
 /** Tool that keys `args.path` like read/write/edit do. */
 function pathTool(name: string, tier: ToolTier, cwd: string): AgentTool {
@@ -53,6 +52,9 @@ afterAll(() => {
 	root.removeSync();
 });
 
+const cached = (tool: AgentTool, args: Record<string, unknown>, grants?: ApprovalGrants) =>
+	resolveApproval(tool, args, "always-ask-cached", {}, grants);
+
 /** A fresh agent directory per case, so grants never leak between cases. */
 function freshAgentDir(): string {
 	return fs.mkdtempSync(path.join(root.path(), "agent-"));
@@ -72,18 +74,18 @@ describe("always-ask-cached resolution", () => {
 		const grants = getApprovalGrants(agentDir, "s1");
 		const notes = approvalTargetKey(cwd, "notes.txt")!;
 
-		expect(resolveApproval(read, { path: "notes.txt" }, "always-ask-cached", {}, grants)).toMatchObject({
+		expect(cached(read, { path: "notes.txt" }, grants)).toMatchObject({
 			policy: "prompt",
 			reason: "target not yet approved",
 		});
 		grants.record(approvalGrantKey("read", notes), "read", "session");
-		expect(resolveApproval(read, { path: "notes.txt" }, "always-ask-cached", {}, grants).policy).toBe("allow");
+		expect(cached(read, { path: "notes.txt" }, grants).policy).toBe("allow");
 		// A read grant never lets a write through; a write grant covers reads.
-		expect(resolveApproval(write, { path: "notes.txt" }, "always-ask-cached", {}, grants).policy).toBe("prompt");
+		expect(cached(write, { path: "notes.txt" }, grants).policy).toBe("prompt");
 		grants.record(approvalGrantKey("write", approvalTargetKey(cwd, "other.txt")!), "write", "session");
-		expect(resolveApproval(read, { path: "other.txt" }, "always-ask-cached", {}, grants).policy).toBe("allow");
+		expect(cached(read, { path: "other.txt" }, grants).policy).toBe("allow");
 		// Without a store nothing counts as remembered.
-		expect(resolveApproval(read, { path: "notes.txt" }, "always-ask-cached", {}).policy).toBe("prompt");
+		expect(cached(read, { path: "notes.txt" }).policy).toBe("prompt");
 	});
 
 	it("covers a folder grant's own files, never a subfolder or what lies below it", () => {
@@ -94,13 +96,13 @@ describe("always-ask-cached resolution", () => {
 		const grants = getApprovalGrants(agentDir, "s1");
 		grants.record(approvalGrantKey("read", approvalDirectoryKey(path.join(cwd, "dir"))), "read", "session");
 
-		expect(resolveApproval(read, { path: "dir/a.ts" }, "always-ask-cached", {}, grants).policy).toBe("allow");
-		expect(resolveApproval(read, { path: "dir/sub/a.ts" }, "always-ask-cached", {}, grants).policy).toBe("prompt");
+		expect(cached(read, { path: "dir/a.ts" }, grants).policy).toBe("allow");
+		expect(cached(read, { path: "dir/sub/a.ts" }, grants).policy).toBe("prompt");
 		const subDir: AgentTool = {
 			...read,
 			approvalCacheTargets: () => [approvalDirectoryKey(path.join(cwd, "dir", "sub"))],
 		};
-		expect(resolveApproval(subDir, {}, "always-ask-cached", {}, grants).policy).toBe("prompt");
+		expect(cached(subDir, {}, grants).policy).toBe("prompt");
 	});
 
 	it("keys a new file under a symlinked folder by where it will land", () => {
@@ -121,8 +123,8 @@ describe("always-ask-cached resolution", () => {
 	it("leaves read-tier calls without targets auto-approved and prompts write/exec ones", () => {
 		const glob = { name: "lsp", approval: "read" as const } as AgentTool;
 		const evalTool = { name: "eval", approval: "exec" as const } as AgentTool;
-		expect(resolveApproval(glob, {}, "always-ask-cached", {}).policy).toBe("allow");
-		expect(resolveApproval(evalTool, {}, "always-ask-cached", {})).toMatchObject({
+		expect(cached(glob, {}).policy).toBe("allow");
+		expect(cached(evalTool, {})).toMatchObject({
 			policy: "prompt",
 			source: "mode",
 		});
@@ -137,7 +139,7 @@ describe("always-ask-cached resolution", () => {
 			resolveApproval(write, { path: "notes.txt" }, "always-ask-cached", { write: "prompt" }, grants),
 		).toMatchObject({ policy: "prompt", source: "user" });
 		const guarded: AgentTool = { ...write, approval: () => ({ tier: "write", override: true, reason: "guarded" }) };
-		expect(resolveApproval(guarded, { path: "notes.txt" }, "always-ask-cached", {}, grants)).toMatchObject({
+		expect(cached(guarded, { path: "notes.txt" }, grants)).toMatchObject({
 			policy: "prompt",
 			source: "tool",
 		});
@@ -145,41 +147,28 @@ describe("always-ask-cached resolution", () => {
 });
 
 describe("approval grant store", () => {
-	it("keeps session grants to their conversation and global grants for every session", () => {
-		const agentDir = freshAgentDir();
-		const key = approvalGrantKey("read", "/x");
-		getApprovalGrants(agentDir, "one").record(key, "read", "session");
-		expect(getApprovalGrants(agentDir, "one").present([key]).has(key)).toBe(true);
-		expect(getApprovalGrants(agentDir, "two").present([key]).has(key)).toBe(false);
-		// A caller that cannot name its conversation sees global grants only.
-		expect(getApprovalGrants(agentDir).present([key]).has(key)).toBe(false);
-
-		getApprovalGrants(agentDir, "one").record(key, "read", "global");
-		expect(getApprovalGrants(agentDir, "two").present([key]).has(key)).toBe(true);
-		expect(getApprovalGrants(agentDir).present([key]).has(key)).toBe(true);
-	});
-
-	it("creates no database until a grant is persisted, and honors deleting it", () => {
+	it("scopes session and global grants, persists lazily, honors deletion, and clears both tiers", () => {
 		const agentDir = freshAgentDir();
 		const file = path.join(agentDir, APPROVAL_CACHE_FILENAME);
 		const key = approvalGrantKey("read", "/x");
-		expect(getApprovalGrants(agentDir).present([key]).size).toBe(0);
+		const has = (session?: string) => getApprovalGrants(agentDir, session).present([key]).has(key);
+		expect(has()).toBe(false);
 		expect(fs.existsSync(file)).toBe(false);
+		getApprovalGrants(agentDir, "one").record(key, "read", "session");
+		expect([has("one"), has("two"), has()]).toEqual([true, false, false]);
 		getApprovalGrants(agentDir, "one").record(key, "read", "global");
-		expect(fs.existsSync(file)).toBe(true);
+		expect([has("two"), has()]).toEqual([true, true]);
 		fs.rmSync(file);
-		expect(getApprovalGrants(agentDir, "one").present([key]).size).toBe(0);
-	});
+		expect(has("three")).toBe(false);
 
-	it("forgets both tiers for every conversation when cleared", () => {
-		const agentDir = freshAgentDir();
 		const sessionKey = approvalGrantKey("read", "/session");
 		const globalKey = approvalGrantKey("read", "/global");
 		getApprovalGrants(agentDir, "one").record(sessionKey, "read", "session");
 		getApprovalGrants(agentDir, "two").record(globalKey, "read", "global");
 		clearApprovalGrants(agentDir);
-		expect(getApprovalGrants(agentDir, "one").present([sessionKey, globalKey]).size).toBe(0);
-		expect(getApprovalGrants(agentDir, "two").present([sessionKey, globalKey]).size).toBe(0);
+		for (const session of ["one", "two"]) {
+			expect(getApprovalGrants(agentDir, session).present([sessionKey, globalKey]).size).toBe(0);
+		}
 	});
 });
 
@@ -333,66 +322,8 @@ describe("always-ask-cached wrapper cycle", () => {
 
 	function runnerWith(sessionManager: SessionManager, select: ExtensionUIContext["select"]): ExtensionRunner {
 		const runner = new ExtensionRunner([], new ExtensionRuntime(), agentDir, sessionManager, modelRegistry);
-		runner.initialize(
-			{
-				sendMessage: () => {},
-				sendUserMessage: () => {},
-				appendEntry: () => {},
-				setLabel: () => {},
-				getActiveTools: () => [],
-				getAllTools: () => [],
-				setActiveTools: async () => {},
-				getCommands: () => [],
-				setModel: async () => false,
-				getThinkingLevel: () => undefined,
-				setThinkingLevel: () => {},
-				getSessionName: () => undefined,
-				setSessionName: async () => {},
-			},
-			{
-				getModel: () => undefined,
-				isIdle: () => true,
-				abort: () => {},
-				hasPendingMessages: () => false,
-				shutdown: () => {},
-				getContextUsage: () => undefined,
-				compact: async () => {},
-				getSystemPrompt: () => [],
-			},
-			undefined,
-			{
-				select,
-				confirm: async () => false,
-				input: async () => undefined,
-				notify: () => {},
-				onTerminalInput: () => () => {},
-				rerenderMessage: () => {},
-				refreshTranscript: () => {},
-				getLinkClicksAvailable: () => false,
-				setStatus: () => {},
-				setWorkingMessage: () => {},
-				setWidget: () => {},
-				setFooter: () => {},
-				setHeader: () => {},
-				setTitle: () => {},
-				custom: async <T>() => undefined as T,
-				pasteToEditor: () => {},
-				setEditorText: () => {},
-				getEditorText: () => "",
-				editor: async () => undefined,
-				addAutocompleteProvider: () => {},
-				setEditorComponent: () => {},
-				getEditorComponent: () => undefined,
-				get theme() {
-					return {} as never;
-				},
-				getAllThemes: async () => [],
-				getTheme: async () => undefined,
-				setTheme: async () => ({ success: false, error: "not implemented" }),
-				getToolsExpanded: () => false,
-				setToolsExpanded: () => {},
-			} satisfies ExtensionUIContext,
-		);
+		const contextActions = { isIdle: () => true, getModel: () => undefined } as unknown as ExtensionContextActions;
+		runner.initialize({} as ExtensionActions, contextActions, undefined, { select } as unknown as ExtensionUIContext);
 		return runner;
 	}
 
@@ -408,38 +339,32 @@ describe("always-ask-cached wrapper cycle", () => {
 		} as AgentToolContext;
 	}
 
+	function run(sessionManager: SessionManager, select: ExtensionUIContext["select"], tool: AgentTool, args = {}) {
+		return new ExtensionToolWrapper(tool, runnerWith(sessionManager, select)).execute(
+			"call",
+			args,
+			undefined,
+			undefined,
+			context(sessionManager),
+		);
+	}
+	const picking = (label: string) =>
+		vi.fn(async (_title: string, options: string[]) => options.find(o => o === label));
+
 	it("remembers a session grant for its conversation only, and an Always grant for every one", async () => {
 		const cwd = path.join(agentDir, "work");
 		const tool = pathTool("write", "write", cwd);
 		const first = SessionManager.inMemory(cwd);
-		const select = vi.fn(async (_title: string, options: string[]) =>
-			options.find(option => option === "Approve File"),
-		);
-		const wrapper = new ExtensionToolWrapper(tool, runnerWith(first, select));
-
-		await wrapper.execute("w1", { path: "a.txt" }, undefined, undefined, context(first));
-		await wrapper.execute("w2", { path: "a.txt" }, undefined, undefined, context(first));
+		const select = picking("Approve File");
+		await run(first, select, tool, { path: "a.txt" });
+		await run(first, select, tool, { path: "a.txt" });
 		expect(select).toHaveBeenCalledTimes(1);
-
-		// Another conversation in the same process asks again.
-		const second = SessionManager.inMemory(cwd);
-		const always = vi.fn(async (_title: string, options: string[]) =>
-			options.find(option => option === "Always Approve File"),
-		);
-		const secondWrapper = new ExtensionToolWrapper(tool, runnerWith(second, always));
-		await secondWrapper.execute("w3", { path: "a.txt" }, undefined, undefined, context(second));
+		// Another conversation in the same process asks again; its Always grant reaches a third without a prompt.
+		const always = picking("Always Approve File");
+		await run(SessionManager.inMemory(cwd), always, tool, { path: "a.txt" });
 		expect(always).toHaveBeenCalledTimes(1);
-
-		// The Always grant reaches a third conversation without a prompt.
-		const third = SessionManager.inMemory(cwd);
 		const never = vi.fn(async () => "Deny");
-		await new ExtensionToolWrapper(tool, runnerWith(third, never)).execute(
-			"w4",
-			{ path: "a.txt" },
-			undefined,
-			undefined,
-			context(third),
-		);
+		await run(SessionManager.inMemory(cwd), never, tool, { path: "a.txt" });
 		expect(never).not.toHaveBeenCalled();
 	});
 
@@ -449,12 +374,9 @@ describe("always-ask-cached wrapper cycle", () => {
 		const session = SessionManager.inMemory(cwd);
 		const answers = ["Approve Once", "Deny", "Approve Once"];
 		const select = vi.fn(async () => answers.shift());
-		const wrapper = new ExtensionToolWrapper(tool, runnerWith(session, select));
-		await wrapper.execute("o1", { path: "a.txt" }, undefined, undefined, context(session));
-		await expect(wrapper.execute("o2", { path: "a.txt" }, undefined, undefined, context(session))).rejects.toThrow(
-			"denied by user",
-		);
-		await wrapper.execute("o3", { path: "a.txt" }, undefined, undefined, context(session));
+		await run(session, select, tool, { path: "a.txt" });
+		await expect(run(session, select, tool, { path: "a.txt" })).rejects.toThrow("denied by user");
+		await run(session, select, tool, { path: "a.txt" });
 		expect(select).toHaveBeenCalledTimes(3);
 	});
 

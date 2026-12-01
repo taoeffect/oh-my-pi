@@ -87,9 +87,8 @@ jobs:
          fail-fast: false
          matrix:
             # Bare names, as scripts/bazel-natives.ts takes them. The Bazel
-            # label is //:natives-<target>. The linux-x64 binary embeds both
-            # x64 variants.
-            target: [linux-x64-baseline, linux-x64-modern, linux-arm64, darwin-arm64]
+            # label is //:natives-<target>. linux-x64 is one x86-64-v2 addon.
+            target: [linux-x64, linux-arm64, darwin-arm64]
       env:
          TARGET: ${{ matrix.target }}
          # In a called workflow, github.* is the caller's context, so a release

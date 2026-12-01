@@ -14,12 +14,12 @@ This repo contains multiple packages, but **`packages/coding-agent/`** is the pr
 |`packages/catalog`|Model catalog: bundled models.json, provider descriptors, model identity/classification|
 |`packages/agent`|Agent runtime with tool calling and state management|
 |`packages/coding-agent`|Main CLI application (primary focus)|
-|`packages/tui`|Terminal UI library with differential rendering|
+|`packages/tui`|UI library: reactive JSX nodes, terminal and native (TSP) renderers, terminal driver, text, theme|
 |`packages/natives`|Bindings for native text/image/grep operations|
 |`packages/stats`|Local observability dashboard (`omp stats`)|
 |`packages/omptype`|ArkType-compatible schema validation with a lazy JIT runtime|
 |`packages/utils`|Shared utilities (logger, streams, temp files)|
-|`crates/pi-natives`|Rust crate for performance-critical text/grep ops|
+|`crates/natives`|Rust crate for performance-critical text/grep ops|
 
 **Catalog import convention**: code in this repo imports catalog _values_ (bundled models, model-thinking helpers, identity, descriptors, model manager/cache) from `@oh-my-pi/pi-catalog/<module>` — never via `@oh-my-pi/pi-ai`. The pi-ai barrel re-exports only the model/effort _types_ its own signatures use (`Model`, `Api`, `ThinkingConfig`, `Effort`, …); type-only imports of those from `@oh-my-pi/pi-ai` are fine.
 
@@ -51,17 +51,17 @@ Add one `###` subsection per feature below this one. Use these fields:
 
 ### Tool approval select menu
 
-- **Keep**: A tool call that needs approval shows a select menu in the TUI. The user picks an option with the arrow keys and `Enter`. The options are `Approve`, `Approve <tool> Commands for Session`, `Approve Similar <tool> Commands for Session`, and `Deny`. The two session options show only when session grants are allowed for the call. Eval prelude calls show `Approve` and `Deny`. In `tools.approvalMode: always-ask-cached`, a prompt that the mode raised for a call with cache targets shows the Ask and remember choices in the same menu instead: `Approve Directory: <folder>`, `Approve File` (or `Approve`), their `Always …` forms, `Approve Once`, and `Deny`. That menu has no session options, and a session approval never answers it.
+- **Keep**: A tool call that needs approval shows a select menu in the TUI. The user picks an option with the arrow keys and `Enter`. The options are `Approve`, `Approve <tool> Commands for Session`, `Approve Similar <tool> Commands for Session`, and `Deny`. The tool name in the two session options is green. The two session options show only when session grants are allowed for the call. Eval prelude calls show `Approve` and `Deny`. In `tools.approvalMode: always-ask-cached`, a prompt that the mode raised for a call with cache targets shows the Ask and remember choices in the same menu instead: `Approve Directory: <folder>`, `Approve File` (or `Approve`), their `Always …` forms, `Approve Once`, and `Deny`. That menu has no session options, and a session approval never answers it. The run status reads `blocked` (kind `permission`) only while a menu is on screen.
 - **Fork code**:
-  - `packages/coding-agent/src/extensibility/extensions/wrapper.ts`: `formatApprovalPrompt` + `uiContext.select(...)` with the options above, then `approveToolForSession`, `addSimilarApproval`, and `addFileApprovals` for the chosen option. When `offersApprovalGrants` is true, `sessionGrants` is false, and the wrapper calls `selectApprovalGrant`, then `recordApprovalGrant` for a grant answer.
+  - `packages/coding-agent/src/extensibility/extensions/wrapper.ts`: `formatApprovalPrompt` + `uiContext.select(...)` with the options above, then `approveToolForSession`, `addSimilarApproval`, and `addFileApprovals` for the chosen option. When `offersApprovalGrants` is true, `sessionGrants` is false, and the wrapper calls `selectApprovalGrant`, then `recordApprovalGrant` for a grant answer. Right before the menu it calls `notifyApprovalWaiting` (see "Approval notification").
   - `packages/coding-agent/src/tools/session-approvals.ts`, `approval-similarity.ts`, `approval-write-targets.ts`.
-  - `packages/coding-agent/src/tools/approval.ts`: `formatApprovalPrompt`, `truncateForPrompt`, `isTruncatedForPrompt`. Keep upstream's `formatApprovalArguments` (PR [#16048](https://github.com/can1357/oh-my-pi/pull/16048)): `formatApprovalPrompt` uses it for `mcp__` tools without their own details, and `MCPTool`, `DeferredMCPTool`, and `WriteTool` (`xd://` paths) use it in `formatApprovalDetails`.
+  - `packages/coding-agent/src/session/agent-session.ts`: the three `clearSessionApprovals(...)` calls (session id change, dispose, and reset or reload).
+  - `packages/coding-agent/src/tools/approval.ts`: `formatApprovalPrompt`, `truncateForPrompt`, `isTruncatedForPrompt`. Keep upstream's `formatApprovalArguments` (PR [#16048](https://github.com/can1357/oh-my-pi/pull/16048)): `formatApprovalPrompt` uses it for `mcp__` tools without their own details, and `MCPTool` uses it in `formatApprovalDetails`.
   - `packages/coding-agent/src/tools/approval.ts` (Ask and remember): `offersApprovalGrants` (the one condition for a grant prompt), `selectApprovalGrant` (the grant menu through `ui.select`, with the full folder listing), and `recordApprovalGrant`.
-  - `packages/coding-agent/src/modes/controllers/event-controller.ts`: `#blockingPrompt` reads the viewed session (`this.ctx.viewSession`) and skips the `blocked` status when `AgentViewSession.isToolApprovedForSession(toolName)` is true. It adds `!offersApprovalGrants(...)` to `sessionGrantMayAnswer`, so the run status never reads "approved" for a grant prompt that the wrapper still shows. When a similar or file session grant may answer the call (`hasSessionApprovalGrants`) and the viewed session is the main session (`session === this.ctx.session`), `#blockingPrompt` sets `untilMenuOpens`, and the controller keeps the `blocked` status in `#heldBlockingPrompts` until the wrapper calls the approval preview waiter right before the menu. So a call that "Approve Similar" covers never reads blocked and never rings a bell. Only the main session's runner calls that waiter, so a hold for another session would never end.
-  - Fork session approvals for worker-thread subagents: `getApprovedTools` (`tools/session-approvals.ts`), `AgentSession.isToolApprovedForSession`, the mirror field `SessionApprovals.approvedTools` (`thread/session-mirror.ts`, published by `thread/session-publisher.ts`), and `RemoteAgentSession.isToolApprovedForSession` (`thread/remote-agent-session.ts`). Only approved tool names are mirrored, not similar or file grants. Keep upstream's `approvals.grants` (`sessionApprovalGrantKeys`).
+  - Blocked status: the run status uses upstream's dialog hold (`#presentDialog` → `holdBlockedStatus` in `modes/controllers/extension-ui-controller.ts`), so it reads `blocked` only while a menu is on screen. The wrapper's menu, `selectApprovalGrant`, and `approvePreludeInvocation` pass `{ signal, blockedKind: "permission" }`. `blockedKind` is on `ExtensionUIDialogOptions` (`extensions/types.ts`), and the controller's `select:` binding forwards it to `showCollabAwareSelector`. A call that a session grant answers opens no menu, so it never reads blocked.
   - `packages/coding-agent/src/session/session-tools.ts`: in the ACP permission gate, `finishSteer` ends the dialog when a user steer arrives. It does not reorder the steering queue.
-  - `packages/coding-agent/src/eval/preludes.ts`: `approvePreludeInvocation` calls `ui.select(formatApprovalPrompt(...), ["Approve", "Deny"])`.
-  - `labelHighlight` on `ExtensionUISelectOption` (`extensions/types.ts`) and `HookSelectorOption` (`packages/tui/src/overlays/hook-selector.ts`).
+  - `packages/coding-agent/src/eval/preludes.ts`: `approvePreludeInvocation` calls `ui.select(formatApprovalPrompt(...), ["Approve", "Deny"], ...)`.
+  - `labelHighlight` (TUI-only): on `ExtensionUISelectOption` (`extensions/types.ts`) and `HookSelectorOption` (`packages/coding-agent/src/ui/overlays/pickers/hook-selector.tsx`, which drops a highlight that is not an exact substring of the label), painted in `success` by `optionLabel` in `packages/coding-agent/src/ui/styles/pickers/hook.ts`. It is not on the collab wire: `toWireSelectOptions` (`extension-ui-controller.ts`) sends the label and description only.
   - `metadataForProvider` in `packages/coding-agent/src/extensibility/custom-tools/types.ts`.
   - `AgentTool.formatApprovalDetails(args)` takes one parameter. Tools truncate details with `truncateForPrompt`.
   - The "Ask and remember" and "Session-scoped approvals" sections in `docs/approval-mode.md`.
@@ -71,20 +71,67 @@ Add one `###` subsection per feature below this one. Use these fields:
   - PR [#16049](https://github.com/can1357/oh-my-pi/pull/16049) (merge `61bc6d217e`, upstream 18.12.3), the dialog and `ui.approve()` parts of commits `cb37f6cf35` and `0365af7610`. They show the Ask and remember grants in `ApprovalDialogComponent` with a "Remember across sessions" toggle, answer through `requestApproval` and `ui.approve()` (`ExtensionApprovalGrant`), use a compact folder listing (`APPROVAL_FOLDER_COMPACT_LISTING`), and fall back to a select menu with upstream labels (`approvalChoiceLabels`, `approvalAnswerForChoice`, `approvalOnceLabel`). Keep the rest of the PR: the `always-ask-cached` mode, `approvalCacheTargets`, the grant store (`approval-cache.ts`), and the folder listing.
   - PR [#15885](https://github.com/can1357/oh-my-pi/pull/15885) (merge `cb580b12e3`, upstream 18.12.6), the steer promotion only, from commits `68f6a973c3`, `e428f03453`, `0b810cc28b`, `55c1943db5`, and `9a4a530039`. The ACP permission gate calls `agent.prioritizeSteering` to move the steer that ended a dialog ahead of older queued steers. Keep the rest of the ACP steering gate (`steeringArrivalSeq`, `steeringArrivalAdmitted`, `steeringArrivalRelease`, park snapshots).
   - PR [#17961](https://github.com/can1357/oh-my-pi/pull/17961) (merge `84c92fbbf4`, upstream after 18.16.0), the approve-key parts of commits `ac3305bb7e` and `da60224c23`. `getShortcutConflict` reports Ctrl+Enter as held by `app.approval.approve` when its binding is emptied (`appApproveKeys(keymap)`), and `docs/extensions.md` says Ctrl+Enter counts for approve and follow-up. Keep the rest of the PR: `getShortcutConflict` with the follow-up fallback (`appFollowUpKeys`), canonical shortcut keys, and `unwrapHashlineHeaderPath`.
-  - Commit `d14c75a528` (upstream after 18.16.0), the approval-scope mirror only. `ExtensionRunner.sessionApprovalKeys` publishes upstream's session approval keys as `SessionViewState.approvals.scopes`, and `#blockingPrompt` reads them through `hasSessionApproval` on `AgentViewSession`, `AgentSession`, and `RemoteAgentSession`. Keep the rest of the commit: worker-thread subagents, the session mirror, `approvals.grants`, and `#blockingPrompt` reading the viewed session.
-- **Markers**: `requestApproval|ApprovalDialogComponent|approval-dialog|ExtensionApprovalPrompt|showCollabAwareApproval|truncateApprovalDetail|ApprovalDetailsOptions|compactApprovalDetail|matchesAppApprove|appApproveKeys|app\.approval\.approve|ui\.approve|sessionApprovalScope|\bhasSessionApproval\b|grantSessionApproval|ExtensionApprovalAnswer|APPROVE_ARM_MS|approvalOwnsComposer|prioritizeSteering|appToolsExpandKey|denyingSteering|approvalSummary|ExtensionApprovalGrant|Remember across sessions|approvalChoiceLabels|approvalAnswerForChoice|approvalOnceLabel|APPROVAL_FOLDER_COMPACT_LISTING|sessionApprovalKeys|approve (and|or) follow-up`
+  - Commit `d14c75a528` (upstream 18.17.0), the approval-scope mirror only. `ExtensionRunner.sessionApprovalKeys` publishes upstream's session approval keys as `SessionViewState.approvals.scopes`, and the blocked-status prediction reads them through `hasSessionApproval` on `AgentViewSession`, `AgentSession`, and `RemoteAgentSession`. Keep the rest of the commit: worker-thread subagents and the session mirror.
+  - Commit `46288e029d` (upstream 18.18.9), the `requestApproval` part only: it runs `ui.approve()` and the upstream select fallback through `askUser`. Keep the rest: the session's user waits are the only source of `blocked`, and the blocked-status prediction and the session approval mirror (`approvals`, `sessionApprovalGrantKeys`) are gone.
+  - Commits `f7230e09b1` and `ff60facdd3` (upstream 18.21.0). They add the composer owner (`ComposerOwner`, `ctx.composerOwner`, `#claimComposerOwner`): a mounted dialog registers it, and paste routing (`#composerTakesPaste`) then sends image and HTML pastes to the composer. Upstream 19.x stopped registering it for the form and ask dialogs, so only the approval dialog registers it. The fork rejects that dialog, so all of it goes. Keep upstream's image-paste routing through `promptPasteTarget`.
+  - Commits `9643f3a48e`, `63354fa637`, and `fcdfcce337` (upstream 19.0.0). They scroll and format the details of the native approval dialog (`packages/tui/src/overlays/approval-dialog.ts`).
+  - Commit `7784896434` (upstream 19.2.0, the reactive TUI rebuild), the approval-dialog parts only: `src/ui/overlays/panels/approval-dialog.tsx` (`ApprovalDialog`), `src/ui/styles/panels/approval-dialog.ts`, `src/modes/view-model/overlays/approval-dialog.ts` and their tests, the `app.approval.approve` keybinding, `appApproveKeys`, and its row in `src/ui/keys/hotkeys.ts`. Keep the rest of the rebuild.
+- **Markers**: `requestApproval|ApprovalDialog|approval-dialog|ExtensionApprovalPrompt|showCollabAwareApproval|truncateApprovalDetail|ApprovalDetailsOptions|compactApprovalDetail|matchesAppApprove|appApproveKeys|app\.approval\.approve|ui\.approve|sessionApprovalScope|\bhasSessionApproval\b|grantSessionApproval|ExtensionApprovalAnswer|APPROVE_ARM_MS|approvalOwnsComposer|prioritizeSteering|denyingSteering|approvalSummary|ExtensionApprovalGrant|Remember across sessions|approvalChoiceLabels|approvalAnswerForChoice|approvalOnceLabel|APPROVAL_FOLDER_COMPACT_LISTING|sessionApprovalKeys|approve (and|or) follow-up|composerOwner|ComposerOwner`
 - **Check**:
-  - `bun test` in `packages/coding-agent` for `test/extensions-runner.test.ts`, `test/acp-agent.test.ts`, `test/tools/approval.test.ts`, `test/modes/controllers/event-controller-approval-title.test.ts`, `test/modes/controllers/event-controller-run-status.test.ts`, `test/thread/focus-view.test.ts`, `test/extension-shortcuts.test.ts`, `test/tools/approval-cached-mode.test.ts`, `test/tools/approval-restricted-folders.test.ts`, and `test/agent-session-acp-permission.test.ts`, and in `packages/tui` for `test/hook-selector-overflow.test.ts`.
-  - Run `omp` with `tools.approvalMode: always-ask` and ask for a `bash` call. The menu MUST show the 4 options, and `Enter` on an option MUST answer it.
+  - `bun test` in `packages/coding-agent` for `test/extensions-runner.test.ts`, `test/acp-agent.test.ts`, `test/tools/approval.test.ts`, `test/modes/controllers/event-controller-run-status.test.ts`, `test/modes/controllers/extension-ui-controller.test.ts`, `test/thread/focus-view.test.ts`, `test/extension-shortcuts.test.ts`, `test/tools/approval-cached-mode.test.ts`, `test/tools/approval-restricted-folders.test.ts`, `test/agent-session-acp-permission.test.ts`, `test/tools/session-approvals.test.ts`, `test/tools/approval-similarity.test.ts`, `test/agent-session-approval-grants.test.ts`, and `test/ui/overlays/pickers/hook-selector.test.tsx`.
+  - Run `omp` with `tools.approvalMode: always-ask` and ask for a `bash` call. The menu MUST show the 4 options with `bash` in green, `Enter` on an option MUST answer it, and the terminal title MUST read blocked only while the menu is open. After `Approve bash Commands for Session`, a second `bash` call MUST NOT prompt or read blocked.
   - Run `omp` with `tools.approvalMode: always-ask-cached` and ask for a `read` of a file. The menu MUST show the Ask and remember options with the folder listing and no session options. After `Approve File`, a second `read` of the same file MUST NOT prompt.
 
-### Wait ladder
+### `/yolo` command
 
-- **Keep**: A `wait` with nothing new blocks for 1 minute. Back-to-back idle waits then block for 5 minutes, then 10 minutes, then 30 minutes, and each wait after that also blocks for 30 minutes. A settled job, a direct message, or a steer still ends a wait at once.
-- **Fork code**: `WAIT_LADDER_MS = [60_000, 300_000, 600_000, 1_800_000]` in `packages/coding-agent/src/tools/wait.ts`, the ladder line in `docs/tools/wait.md`, and the ladder tests in `packages/coding-agent/test/tools/wait.test.ts`.
-- **Rejected upstream**: the window values of commit `4565560e28` (upstream 18.17.0). It returns an idle `wait` after 5s and climbs 5s → 10s → 30s → 1m → 5m. A model that waits on a job has nothing else to do, so it wakes after 5s only to post a filler message. Keep the rest of the commit: the ladder itself (`IdleStreak`, `WAIT_LADDER_RESET_MS`, `WAIT_NOTICE_RUNG`) and the `wait-idle.md` notice.
-- **Markers**: `5_000, 10_000, 30_000|climbs 5s|10s rung`
-- **Check**: `bun test test/tools/wait.test.ts` in `packages/coding-agent`.
+- **Keep**: In the TUI, `/yolo` turns yolo mode (the `--yolo` auto-approval) on or off until omp exits. It is never saved. Turning it off returns to the approval mode that was in effect before yolo.
+- **Fork code**:
+  - `packages/coding-agent/src/slash-commands/builtin-modes.ts`: the `yolo` command spec and `toggleYoloMode`.
+  - `packages/coding-agent/src/session/agent-session.ts`: `isAutoApproveEnabled` and `setAutoApprove`.
+  - `packages/coding-agent/src/tools/approval.ts`: `holdYoloApprovalMode` and `releaseYoloApprovalMode` (`main.ts` also holds it for `--yolo`).
+  - `packages/coding-agent/src/session/session-tools.ts`: the `autoApprove` getter and setter.
+  - `/yolo` in `docs/approval-mode.md` and `docs/cli-reference.md`.
+- **Rejected upstream**: none so far.
+- **Markers**: none.
+- **Check**: `bun test test/yolo-toggle.test.ts` in `packages/coding-agent`. Run `omp` and send `/yolo` twice: the status MUST read "Yolo mode on…", then "Yolo mode off…".
+
+### `session_tokens` status-line segment
+
+- **Keep**: The status line can show a `session_tokens` segment: the live context load in tokens, the same number that `context_pct` shows as a percent. It drops after `/handoff` or compaction, unlike the cumulative `token_total`. No preset uses it.
+- **Fork code**: `case "session_tokens"` in `packages/coding-agent/src/ui/status/segments.ts`, the id in `packages/coding-agent/src/config/status-line-schema.ts`, and the `token_total` / `session_tokens` paragraph in `docs/settings.md`.
+- **Rejected upstream**: none so far.
+- **Markers**: none.
+- **Check**: `bun test test/ui/status/session-tokens.test.ts test/ui/status/segment-registry.test.ts` in `packages/coding-agent`.
+
+### Settings compare by value
+
+- **Keep**: The settings panel marks a setting as changed, and counts it on its page, only when its value differs from the default by value. A record or array setting at its default, such as `retry.fallbackChains`, is not changed when the settings host returns a fresh copy.
+- **Fork code**: `isChanged` in `packages/coding-agent/src/ui/overlays/settings/settings.tsx` returns `!Bun.deepEquals(value, def.defaultValue)`.
+- **Rejected upstream**: none so far.
+- **Markers**: none.
+- **Check**: `bun test test/ui/settings/changed-count.test.ts` in `packages/coding-agent`. Run `omp` and open `/settings`: with `retry.fallbackChains` at its default, the Model page MUST NOT count a change.
+
+### Approval notification
+
+- **Keep**: With `approval.notify: on` (default `off`), omp sends a terminal notification (a bell under tmux) when a tool call or an eval prelude call waits for approval. A call that a session grant answers sends none.
+- **Fork code**:
+  - `packages/coding-agent/src/modes/settings.ts`: `cfgApprovalNotify`.
+  - `packages/coding-agent/src/tools/approval.ts`: `notifyApprovalWaiting`, through `notifyTerminal` from `@oh-my-pi/pi-tui/driver/session`. The wrapper and `approvePreludeInvocation` call it right before the menu.
+  - The `approval.notify` row in `docs/settings.md`.
+- **Rejected upstream**: none so far.
+- **Markers**: none.
+- **Check**: `bun test test/extensions-runner.test.ts` in `packages/coding-agent` (the `approval.notify` cases).
+
+### Fork update path
+
+- **Keep**: A fork release build (version `X.Y.Z-taoeffect.N`) checks for and installs updates only from the `@taoeffects/omp` npm package. It never updates itself in the background (`update.auto` is ignored); it shows the update notice, and the user runs `omp update`. When upstream has a release newer than the fork's upstream base, startup shows an "Upstream Release" notice, and `omp update` prints the same message.
+- **Fork code**:
+  - `packages/coding-agent/src/cli/update-cli.ts`: `FORK_PACKAGE`, `isForkReleaseBuild`, `checkForkReleases`, `runForkUpdate`, `updateForkRelease`, the fork branch in `getLatestRelease`, and the fork gate in `canSelfUpdate` (used by `cli/auto-update.ts` and the setup wizard's `auto-update` scene in `modes/setup.ts`).
+  - `packages/coding-agent/src/main.ts`: `VersionCheck` (`update`, `upstreamAhead`) from `checkForNewVersion`, and the `showUpstreamAheadNotification` call.
+  - `showUpstreamAheadNotification` in `modes/utils/ui-helpers.ts`, `modes/interactive-mode.ts`, and `modes/types.ts`, and `UpstreamAheadNotice` (`modes/interactive/upstream-ahead-notice.tsx`).
+- **Rejected upstream**: none so far.
+- **Markers**: none.
+- **Check**: `bun test test/cli/update-cli.test.ts` in `packages/coding-agent` (the "taoeffect fork release builds" cases).
 
 ## Code Quality
 
@@ -280,10 +327,10 @@ All text displayed in tool renderers must be sanitized. Raw content (file conten
 
 **Rules:**
 
-- **Tabs → spaces** via `replaceTabs()` (from `@oh-my-pi/pi-tui` or `../tools/render-utils`).
-- **Truncate** lines with `truncateToWidth()` / `ui.truncate()`. Use `TRUNCATE_LENGTHS` constants.
-- **Shorten paths** with `shortenPath()` (replaces home with `~`).
-- **Preview limits** from `PREVIEW_LIMITS`. No ad-hoc numbers.
+- **Tabs → spaces** via `replaceTabs()` (from `@oh-my-pi/pi-tui/text/width` or `src/utils/text-width.ts`).
+- **Truncate** lines with `truncate()` (`@oh-my-pi/pi-tui/text/width`) / `truncateToWidth()` (`src/utils/text-width.ts`). Use `TRUNCATE_LENGTHS` constants (`src/utils/render-utils.ts`).
+- **Shorten paths** with `shortenPath()` (`src/utils/render-utils.ts`; replaces home with `~`).
+- **Preview limits** from `PREVIEW_LIMITS` (`src/utils/render-utils.ts`). No ad-hoc numbers.
 
 **Apply to every render path**, not just the happy one:
 
@@ -299,15 +346,15 @@ Tool-call previews can have **multiple render paths**. If you add preview-only f
 For the bash tool specifically:
 
 - The pending preview may need raw `partialJson`, not just parsed `arguments`. Parsed args lag until a JSON object closes, which makes inline env assignments appear only at the end.
-- Preserve preview-only fields (e.g. `__partialJson`) through `event-controller.ts`, transcript rebuilds in `ui-helpers.ts`, and merged call/result rendering in `tool-execution.ts`. Missing one path causes inconsistent previews.
-- `ToolExecutionComponent.#buildRenderContext()` for bash must work even before a result exists — the renderer uses call args plus render context to show the command preview while streaming.
+- Preserve preview-only fields (e.g. `__partialJson`) through `modes/controllers/event-controller.ts`, transcript rebuilds in `modes/utils/ui-helpers.ts`, and merged call/result rendering in `ui/transcript/tool-block.tsx`. Missing one path causes inconsistent previews.
+- `ToolCall.#buildRenderContext()` (`ui/transcript/tool-block.tsx`) for bash must work even before a result exists — the renderer uses call args plus render context to show the command preview while streaming.
 - Verify both live streaming and rebuilt transcript paths after any bash preview change. A fix in one path does not fix the other.
 
 ## Commands
 
 - NEVER commit unless asked.
 - Never use `tsc`/`npx tsc` — always `bun check`.
-- Never run `cargo test` directly for Rust tests — use `bun run test:rs`. It runs `cargo nextest run` (config: `.config/nextest.toml`) followed by a `cargo test --doc` pass, because nextest does not execute doctests. The doctest pass runs every runnable doctest in the workspace's lib crates; today that is tree-sitter-go's one example (pi-natives is a `cdylib`, which rustdoc skips; pi-builtins' examples are `ignore`d vendored uutils docs).
+- Never run `cargo test` directly for Rust tests — use `bun run test:rs`. It runs `cargo nextest run` (config: `.config/nextest.toml`) followed by a `cargo test --doc` pass, because nextest does not execute doctests. The doctest pass runs every runnable doctest in the workspace's lib crates; today that is tree-sitter-go's one example (omp-natives is a `cdylib`, which rustdoc skips; omp-builtins' examples are `ignore`d vendored uutils docs).
 - `bun check`'s Rust half runs only when the branch changed a Rust-affecting file (`*.rs`, `crates/`, Cargo/toolchain files) since its merge base with `upstream/main` or `origin/main`, committed or not; it always runs in GitHub Actions, when that cannot be determined (e.g. shallow clone), or with `OMP_FORCE_RUST_TASKS=1`.
 - Merge commits (maintainer merges of PRs) follow: `Merge PR #<number>: <conventional PR subject> (@<author>)` — e.g. `Merge PR #6386: feat(catalog): add native Meta Model API provider (@eggpeat)`.
 ## Rust Build Profiles
