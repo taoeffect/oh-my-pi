@@ -12,6 +12,7 @@
 
 - Chrome panel sessions now act in the tab you sent the prompt from instead of opening a background tab, unless you ask for a new one
 - Auto-QA reports no longer carry a configured secret that the model quoted by its placeholder
+- Resuming a session that went on in another file opens that newer copy even when its last turn landed in the same millisecond as the original's
 
 ## [19.4.0] - 2026-11-30
 

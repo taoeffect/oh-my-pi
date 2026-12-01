@@ -324,8 +324,9 @@ jobs:
               fi
               HOME="$work/home" XDG_DATA_HOME="$work/xdg" "$binary" --smoke-test
               # The binary extracts its addon into <natives dir>/<natives
-              # version>. That folder must carry the fork version: an upstream
-              # omp of the same base version uses the plain one.
+              # version>/embedded-<addon hash>. The version folder must carry
+              # the fork version: an upstream omp of the same base version uses
+              # the plain one.
               base="${VERSION%-taoeffect.*}"
               found=false
               for natives in "$work/xdg/omp/natives" "$work/home/.omp/natives"; do
@@ -333,12 +334,12 @@ jobs:
                   echo "::error::$name/omp extracted its native addon into $natives/$base, the upstream base version folder"
                   exit 1
                 fi
-                if compgen -G "$natives/$VERSION/pi_natives.*.node" > /dev/null; then
+                if compgen -G "$natives/$VERSION/embedded-*/pi_natives.*.node" > /dev/null; then
                   found=true
                 fi
               done
               if [ "$found" != true ]; then
-                echo "::error::$name/omp left no pi_natives.*.node in <natives dir>/$VERSION"
+                echo "::error::$name/omp left no pi_natives.*.node in <natives dir>/$VERSION/embedded-*"
                 find "$work/home" "$work/xdg" -name 'pi_natives.*' || true
                 exit 1
               fi

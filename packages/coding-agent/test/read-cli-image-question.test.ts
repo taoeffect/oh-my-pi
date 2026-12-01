@@ -11,7 +11,9 @@ const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8B
 // Custom vision provider with a real (dummy) inline key so it counts as
 // available; its baseUrl points at a dead local port, so the completion attempt
 // gets no answer and ends at the image question's timeout (200 ms, set below) —
-// never the registry guard, and never a real network call.
+// never the registry guard, and never a real network call. modelRoles.vision
+// pins it: without a role, the first available image model wins, and ambient
+// credentials in the environment (AWS, GITLAB_TOKEN) put a bundled model first.
 const MODELS_YML = `providers:
   testvision:
     api: openai-completions
@@ -36,6 +38,7 @@ it("omp read resolves a vision model for image questions", async () => {
 	await withReadProject(async ({ projectDir, agentDir, read }) => {
 		await Bun.write(path.join(projectDir, ".omp", "config.yml"), "images:\n  questionTimeoutMs: 200\n");
 		await Bun.write(path.join(agentDir, "models.yml"), MODELS_YML);
+		await Bun.write(path.join(agentDir, "config.yml"), "modelRoles:\n  vision: testvision/vmodel\n");
 		const png = path.join(projectDir, "test.png");
 		await Bun.write(png, Buffer.from(PNG_1X1, "base64"));
 		const { exitCode, output, error } = await read(`${png}?q=describe this image`);
