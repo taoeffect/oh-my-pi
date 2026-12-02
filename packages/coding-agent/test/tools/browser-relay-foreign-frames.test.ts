@@ -223,6 +223,58 @@ describe("pastForeignFrames", () => {
 	);
 
 	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"empties a frame again when the vendor's page committed over an earlier sweep's blank document, naming it once",
+		async () => {
+			// The page's frame starts on the blank document an earlier sweep gave it.
+			const server = Bun.serve({
+				port: 0,
+				hostname: "127.0.0.1",
+				fetch: request =>
+					new Response(
+						new URL(request.url).pathname === "/vendor"
+							? "<title>Vault card</title>"
+							: `<title>Login</title><iframe src="${OTHER_CARD}" srcdoc=""></iframe>`,
+						{ headers: { "Content-Type": "text/html" } },
+					),
+			});
+			const browser = await launchBrowser();
+			try {
+				const page = await browser.newPage();
+				await page.goto(server.url.href);
+				// What a lost race leaves: the vendor's page committed over that blank document anyway. A page of another
+				// origin stands in for the vendor's page.
+				const [frame] = page.mainFrame().childFrames();
+				await frame.goto(`http://localhost:${server.port}/vendor`);
+				expect(await page.evaluate(`document.querySelector("iframe").contentDocument === null`)).toBeTrue();
+				const sweeps: unknown[] = [];
+				Reflect.set(globalThis, "chrome", {
+					runtime: { id: RELAY_ID },
+					scripting: {
+						executeScript: async (injection: { func: (...args: never[]) => unknown; args?: unknown[] }) => {
+							const result = await page.evaluate(`(() => {
+								globalThis.chrome = { dom: { openOrClosedShadowRoot: element => element.shadowRoot } };
+								return (${String(injection.func)})(...${JSON.stringify(injection.args ?? [])});
+							})()`);
+							sweeps.push(result);
+							return [{ frameId: 0, result }];
+						},
+					},
+				});
+				await pastForeignFrames(1, refused(1));
+				// Counted, so the retries wait for its blank document, but not reported again: the earlier sweep was.
+				expect(sweeps).toEqual([{ found: 1, emptied: [] }]);
+				await page.waitForFunction(`document.querySelector("iframe").contentDocument?.URL === "about:srcdoc"`, {
+					timeout: 5_000,
+				});
+			} finally {
+				await closeLaunchedBrowser({ browser });
+				server.stop(true);
+			}
+		},
+		30_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
 		"reads a frame's page only up to its title, however large the page",
 		async () => {
 			// A page whose title comes first and whose body never ends.

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed omp staying locked out of a tab after a password manager's save or autofill frame loaded just as omp emptied it. omp now empties that frame again and reattaches.
+
 ## [19.4.0] - 2026-11-30
 
 ### Added

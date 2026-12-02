@@ -21,6 +21,8 @@ const sweeps = new Map<number, Promise<number>>();
 /** An element the injected sweep walks. */
 interface PageElement {
 	readonly tagName: string;
+	/** `null` while a frame shows a page of another origin, such as another extension's page. */
+	readonly contentDocument?: PageRoot | null;
 	getAttribute(name: string): string | null;
 	setAttribute(name: string, value: string): void;
 	readonly style: { setProperty(name: string, value: string, priority?: string): void };
@@ -174,14 +176,18 @@ async function neutralizeForeignFrames(tabId: number): Promise<number> {
 						if (tag === "IFRAME" || tag === "FRAME") {
 							const src = element.getAttribute("src") ?? "";
 							if (src.startsWith("chrome-extension://") && !src.startsWith(`chrome-extension://${self}/`)) {
-								// `srcdoc` outranks `src`; a `<frame>` has no `srcdoc`. Setting `srcdoc` again would
-								// reload the frame and delay the blank document the retry waits for.
+								// `srcdoc` outranks `src`; a `<frame>` has no `srcdoc`. Setting `srcdoc` again reloads the
+								// frame, which delays the blank document the retry waits for, so it is set again only
+								// when the frame still shows another origin's page: the vendor's page committed after
+								// an earlier sweep and Chrome dropped the blank document. That frame was reported then.
 								if (tag === "FRAME") {
 									element.setAttribute("src", "about:blank");
 									swept.emptied.push(src);
 								} else if (element.getAttribute("srcdoc") === null) {
 									element.setAttribute("srcdoc", "");
 									swept.emptied.push(src);
+								} else if (element.contentDocument === null) {
+									element.setAttribute("srcdoc", "");
 								}
 								element.style.setProperty("display", "none", "important");
 								swept.found++;
